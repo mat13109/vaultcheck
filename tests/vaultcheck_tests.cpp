@@ -234,6 +234,36 @@ private slots:
         QVERIFY(backend.report().isEmpty());
     }
 
+    void revealStaysSeparateAndClearsWithReport() {
+        QTemporaryDir dir;
+        const auto vault = dir.filePath("sample.csv");
+        QVERIFY(write(vault, "type,name,login_password\nlogin,example,example\nlogin,Store,example\n"));
+        Backend backend(nullptr, dir.path(), fakeKeyring(dir));
+        backend.scan({QUrl::fromLocalFile(vault)});
+        QTRY_VERIFY(!backend.busy());
+        const auto report = backend.report();
+        const auto bytes = QJsonDocument::fromVariant(report).toJson();
+        QVERIFY(!bytes.contains("example") && !bytes.contains("nameTag"));
+        backend.revealName("2");
+        QVERIFY(backend.revealed().isEmpty());
+        backend.revealName("1");
+        QTRY_COMPARE(backend.revealed()["title"].toString(), "example");
+        QCOMPARE(backend.report(), report);
+        backend.revealName("1");
+        backend.hideName();
+        QVERIFY(backend.revealed().isEmpty());
+        QVERIFY(QFile::remove(vault));
+        backend.revealName("1");
+        QTRY_VERIFY(backend.revealed().contains("title"));
+        QVERIFY(backend.revealed()["title"].toString().isEmpty());
+        QCOMPARE(backend.report(), report);
+        backend.revealName("1");
+        backend.clear();
+        backend.revealName("1");
+        QTRY_VERIFY(backend.findChildren<QProcess *>().isEmpty());
+        QVERIFY(backend.revealed().isEmpty() && backend.report().isEmpty());
+    }
+
     void settlementsSurviveRescanAndFollowOnlyTheSameLogin() {
         QTemporaryDir dir;
         const auto tool = fakeKeyring(dir);
@@ -512,7 +542,8 @@ private slots:
         TestPicker picker;
         Backend backend(&picker, dir.path(), fakeKeyring(dir));
         const auto example = dir.path() + "/test vault.csv";
-        QVERIFY(write(example, "folder,type,name,login_password\n,login,Mail,aTestOnly!\n,login,Games,aTestOnly!\n"
+        QVERIFY(write(example, "folder,type,name,login_password\n,login,mail@example.test,aTestOnly!\n"
+                               ",login,Games aTestOnly!,aTestOnly!\n"
                                "Recycle Bin/Child,login,Ignore,aTestOnly!\n"));
         picker.chosen = {QUrl::fromLocalFile(example)};
 
@@ -553,6 +584,30 @@ private slots:
             QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier,
                               target->mapToScene(target->boundingRect().center()).toPoint());
         };
+        QTRY_VERIFY(item(list, "title1") && item(list, "title2"));
+        QCOMPARE(item(list, "title1")->property("text").toString(), "mail@example.test");
+        QCOMPARE(item(list, "title2")->property("text").toString(), "Games ••••");
+        QVERIFY(!item(list, "reveal1")->isVisible());
+        QVERIFY(!QJsonDocument::fromVariant(backend.report()).toJson().contains("aTestOnly!"));
+        click("reveal2");
+        QTRY_COMPARE(item(list, "title2")->property("text").toString(), "Games aTestOnly!");
+        QVERIFY(!QJsonDocument::fromVariant(backend.report()).toJson().contains("aTestOnly!"));
+        click("reveal2");
+        QCOMPARE(item(list, "title2")->property("text").toString(), "Games ••••");
+        click("reveal2");
+        QTRY_COMPARE(backend.revealed()["title"].toString(), "Games aTestOnly!");
+        click("showNames");
+        QTRY_VERIFY(backend.revealed().isEmpty());
+        QTRY_VERIFY(item(list, "title2"));
+        QCOMPARE(item(list, "title2")->property("text").toString(), "Private item");
+        QVERIFY(!item(list, "reveal2")->isVisible());
+        click("showNames");
+        QTRY_VERIFY(item(list, "title2"));
+        QCOMPARE(item(list, "title2")->property("text").toString(), "Games ••••");
+        click("reveal2");
+        QTRY_COMPARE(backend.revealed()["title"].toString(), "Games aTestOnly!");
+        QTest::keyClick(window, Qt::Key_Escape);
+        QTRY_VERIFY(backend.revealed().isEmpty());
         QTRY_VERIFY(item(list, "settle1"));
         click("settle1");
         QTRY_COMPARE(list->property("count").toInt(), 1);

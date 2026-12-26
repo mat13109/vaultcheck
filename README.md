@@ -19,6 +19,8 @@ Open **Vaultcheck** from the app launcher or run `vaultcheck`. On Omarchy, press
 ## Read the report
 
 - Counts refer to login items. Categories overlap. An item number is its position in the export, including other item types, starting at 1. CSV numbering excludes the header. With several files, #2.7 means item 7 in the second selected file.
+- **Show item names** displays Bitwarden titles, including email addresses and URLs. Long titles wrap and the display stops at 4,096 characters. **Unnamed item** means the title has no visible text. Turn off **Show item names** to display **Private item** everywhere and search by item number only.
+- **••••** masks text in a title that matches a current password or an old password from the scan. **Reveal name** shows that one title, which may expose password text on screen. **Hide name**, Esc or switching away from the window masks it again. Search uses the masked version.
 - **Recycle Bin** and its subfolders are excluded before all checks, including history, reuse and online lookups. The count shows skipped logins. Any whole folder name matching “Recycle Bin” in a slash-separated Bitwarden path qualifies, ignoring case and surrounding spaces. “Recycle Bin backups” stays in scope. JSON and ZIP use the exported folder list and item folder IDs. CSV uses the folder column. Vaultcheck cannot detect a folder if the export omits that information.
 - **Settle** hides that login and password from Review, Reused, Similar, Weak and Exposed. **Settled** shows matching logins in the current scan. Use **Restore** there or in **All** to undo a choice. Settled logins still count toward totals, reuse groups and optional breach checks. Other accounts sharing the password stay visible. A new password gets a fresh review. New findings for an unchanged password remain visible in Settled and All.
 - **Clear** closes the report and keeps saved choices. JSON and ZIP identify a login by its Bitwarden ID when available. Without an ID, including in CSV, the folder, name, username and login URLs identify it. Editing these fields can bring it back. Identical copies of the same login and password share a choice. The sample report is always temporary.
@@ -34,6 +36,8 @@ Open **Vaultcheck** from the app launcher or run `vaultcheck`. On Omarchy, press
 
 The scanner runs in a short-lived Python process with core dumps disabled. The desktop portal can identify the window process to open the file chooser and receive drops. Within Vaultcheck, only the scanner reads the selected export. Your file manager may preview plaintext, so avoid sharing your screen while choosing a file. Offline mode applies a Linux seccomp filter that denies new sockets. No report is written. The local window receives item numbers, sanitized titles, findings and scores. Titles may still contain personal information. Turn off **Show item names** to mask them. Desktop file pickers may remember paths. Closing the window does not guarantee erasure from memory, swap, backups or file history.
 
+When a scan contains masked titles, Vaultcheck keeps the export paths in memory until you clear the report. **Reveal name** reopens the relevant export offline and verifies the title at that item number before showing it. The original file must still be available. The revealed text stays out of the report and saved choices.
+
 **Also check Have I Been Pwned online** is off by default and resets after each scan. When enabled the worker makes [padded HTTPS range requests](https://haveibeenpwned.com/API/v3#SearchingPwnedPasswordsByRange) in random order. The service sees the connection IP address and the first five hexadecimal characters of each password’s SHA-1 hash. Identical prefixes are queried only once. Full passwords, full hashes, item names and usernames stay local. The worker compares returned suffixes locally. Three failed requests stop further lookups and the report counts unchecked passwords.
 
 On the first **Settle**, Vaultcheck stores a random key in the desktop keyring and writes a private file named **settled.json** under **~/.local/state/vaultcheck** (or **$XDG_STATE_HOME/vaultcheck**). The file contains a key identifier and HMAC-SHA256 markers for settled login and password pairs. It contains no account names, passwords, export paths or findings. Keep the key and file private. If storage or the keyring is unavailable, the window warns you and changes last only for that scan.
@@ -48,7 +52,7 @@ To forget every choice, including entries absent from the current export, close 
 | T | Run the offline sample |
 | Ctrl+F | Filter results |
 | F1 or ? | Show help |
-| Esc | Leave search, cancel a scan or clear results |
+| Esc | Hide a revealed name, leave search, cancel a scan or clear results |
 | Ctrl+Q | Quit |
 
 ## Build and install

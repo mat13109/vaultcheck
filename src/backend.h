@@ -15,6 +15,7 @@ class Backend : public QObject {
     Q_PROPERTY(QString stage READ stage NOTIFY changed)
     Q_PROPERTY(double fraction READ fraction NOTIFY changed)
     Q_PROPERTY(QVariantMap report READ report NOTIFY changed)
+    Q_PROPERTY(QVariantMap revealed READ revealed NOTIFY revealedChanged)
     Q_PROPERTY(QVariantMap settled READ settled NOTIFY settlementChanged)
     Q_PROPERTY(bool saving READ saving NOTIFY settlementChanged)
     Q_PROPERTY(bool temporary READ temporary NOTIFY settlementChanged)
@@ -29,6 +30,7 @@ public:
     QString stage() const { return m_stage; }
     double fraction() const { return m_fraction; }
     QVariantMap report() const { return m_report; }
+    QVariantMap revealed() const { return m_revealed; }
     QVariantMap settled() const;
     bool saving() const { return !busy() && m_store.pending(); }
     bool temporary() const { return m_store.temporary(); }
@@ -37,10 +39,13 @@ public:
     Q_INVOKABLE void scan(const QList<QUrl> &urls, bool online = false);
     Q_INVOKABLE void test();
     Q_INVOKABLE void clear();
+    Q_INVOKABLE void revealName(const QString &ref);
+    Q_INVOKABLE void hideName();
     Q_INVOKABLE void setSettled(const QString &ref, bool value);
 
 signals:
     void changed();
+    void revealedChanged();
     void settlementChanged();
     void picked(const QList<QUrl> &urls);
 
@@ -50,6 +55,10 @@ private:
     void failed(const QString &message);
     FilePicker *m_picker;
     QProcess *m_worker = nullptr;
+    QProcess *m_nameWorker = nullptr;
+    QStringList m_paths;
+    QHash<QString, QString> m_nameTags;
+    QVariantMap m_revealed;
     QString m_error, m_stage;
     double m_fraction = 0;
     bool m_demo = false;

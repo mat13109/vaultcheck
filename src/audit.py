@@ -381,15 +381,42 @@ def breaches(passwords, progress):
     return found
 
 
+def printable(value):
+    return "".join(" " if c.isspace() else c for c in value if c.isprintable() or c.isspace()).strip()
+
+
+def display_name(name):
+    # Bound the text sent to Qt even if a malformed export puts a whole file in the name.
+    return printable(name[:MAX_LENGTH]) + ("…" if len(name) > MAX_LENGTH else "")
+
+
 def safe_title(name, secrets_by_length):
-    # Item titles are user-controlled. Never render markup, email addresses, or a pasted password.
-    title = "".join(c for c in name if c.isprintable()).strip()
-    if "@" in title or "://" in title or len(title) > 100:
-        return ""
+    title = display_name(name)
+    chars = list(title)
+    # Match the original text so overlapping passwords are covered too. NUL
+    # cannot occur in printable text. Collapse each masked run to a fixed width.
     for length, values in secrets_by_length.items():
-        if any(title[i:i+length] in values for i in range(len(title) - length + 1)):
-            return ""
-    return title
+        for i in range(len(title) - length + 1):
+            if title[i:i+length] in values:
+                chars[i:i+length] = "\0" * length
+    return re.sub("\0+", "••••", "".join(chars)), "\0" in chars
+
+
+def name_tag(key, name):
+    return hmac.digest(key, b"name\0" + name.encode(), "sha256").hex()
+
+
+def reveal_name(request):
+    # Reopen only the selected export and verify that the name is unchanged.
+    # Never substitute a username, URI, or password field for a missing name.
+    file_no, _, number = request["reveal"].rpartition(".")
+    path = request["paths"][int(file_no or "1") - 1]
+    key = bytes.fromhex(request["key"])
+    entries, _, _ = load([path])
+    for entry in entries:
+        if entry.ref == number and entry.password and hmac.compare_digest(name_tag(key, entry.name), request["tag"]):
+            return display_name(entry.name)
+    raise AuditError("read")
 
 
 def audit(entries, history, excluded=0, *, online=False, progress=lambda *_: None, key=None):
@@ -400,8 +427,8 @@ def audit(entries, history, excluded=0, *, online=False, progress=lambda *_: Non
     if not grouped:
         raise AuditError("excluded" if excluded else "empty")
     for value in set(grouped) | history:
-        if len(value) <= 100:
-            secrets_by_length[len(value)].add(value)
+        if cleaned := printable(value[:MAX_LENGTH]):
+            secrets_by_length[len(cleaned)].add(cleaned)
     reused = group_ids(grouped.values())
     rows = []
     for i, entry in enumerate(entries):
@@ -413,9 +440,12 @@ def audit(entries, history, excluded=0, *, online=False, progress=lambda *_: Non
         score, reasons, estimate = strength(entry)
         if pw in history:
             reasons.append("history")
-        rows.append(dict(ref=entry.ref, title=safe_title(entry.name, secrets_by_length),
-                         marker=entry.marker(key) if key else entry.ref,
-                         score=score, reasons=reasons, estimate=estimate, exact=reused.get(entry.ref, 0)))
+        title, masked = safe_title(entry.name, secrets_by_length)
+        row = dict(ref=entry.ref, title=title, masked=masked, marker=entry.marker(key) if key else entry.ref,
+                   score=score, reasons=reasons, estimate=estimate, exact=reused.get(entry.ref, 0))
+        if masked and key:
+            row["nameTag"] = name_tag(key, entry.name)
+        rows.append(row)
     similar = similar_groups(grouped, progress)
     hits = breaches(grouped, progress) if online else {}
     for row, item in zip(rows, (e for e in entries if e.password), strict=True):
@@ -463,6 +493,10 @@ def run():
         send(stage=stage, done=done, total=total)
     try:
         request = json.load(sys.stdin)
+        if "reveal" in request:
+            restrict(False)
+            send(name=reveal_name(request))
+            return
         sample = request.get("demo") is True
         online = not sample and request.get("online") is True
         restrict(online)

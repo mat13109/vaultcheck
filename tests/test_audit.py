@@ -30,8 +30,8 @@ def local(*values, online=False):
     return audit.audit([audit.Login(str(i), "Service", p) for i, p in enumerate(values)], set(), online=online)
 
 
-def run_worker(*paths):
-    request = json.dumps(dict(paths=list(map(str, paths)), key="ab" * 32))
+def run_worker(*paths, **options):
+    request = json.dumps(dict(paths=list(map(str, paths)), key="ab" * 32, **options))
     proc = subprocess.run([sys.executable, "-IBS", str(WORKER)], input=request, capture_output=True,
                           text=True, timeout=15, check=True)
     if proc.stderr:
@@ -160,12 +160,46 @@ class Formats(unittest.TestCase):
         entry = audit.Login("1", "Mail", STRONG, USER)
         self.assertNotEqual(entry.marker(b"a"), entry.marker(b"b"))
 
-    def test_titles_are_filtered(self):
-        path = self.jsonfile(login(STRONG, "pasted " + STRONG), login("abc", USER), login("hi", "☃\n\u202eOK"))
+    def test_names_include_emails_urls_and_long_text(self):
+        names = ["contact@example.test", "https://bank.example.test/login", "Work " + "x" * 180,
+                 "<b>Plain text</b>", "☃\n\u202eOK", ""]
+        path = self.jsonfile(*(login(STRONG, name) for name in names))
         report, output = run_worker(path)
+        self.assertEqual([r["title"] for r in report["report"]["rows"]], names[:4] + ["☃ OK", ""])
+        self.assertTrue(all(not r["masked"] and "nameTag" not in r for r in report["report"]["rows"]))
+        for value in (STRONG, USER, SECRET, "hidden", "private-token"):
+            self.assertNotIn(value, output)
+
+    def test_mask_only_secret_spans_including_overlaps_and_history(self):
+        old = "p" * 120
+        path = self.jsonfile(dict(login(STRONG, "Mail " + STRONG + " work"), passwordHistory=[{"password": old}]),
+                             login("test-abc", old), login("abc-def", "Site test-abc-def"),
+                             login("code\nword", "code\nword @ office"))
+        report, output = run_worker(path)
+        rows = report["report"]["rows"]
+        self.assertEqual({r["ref"]: r["title"] for r in rows},
+                         {"1": "Mail •••• work", "2": "••••", "3": "Site ••••", "4": "•••• @ office"})
+        self.assertTrue(all(r["masked"] and r["nameTag"] for r in rows))
+        for value in (STRONG, old, "test-abc", "abc-def", "code word", USER, SECRET):
+            self.assertNotIn(value, output)
+
+    def test_reveal_only_the_requested_name_and_reject_changed_export(self):
+        other = self.csvfile("alternate")
+        name = "Office " + STRONG
+        path = self.jsonfile({"type": 2}, login(STRONG, name))
+        report, output = run_worker(other, path)
         self.assertNotIn(STRONG, output)
-        self.assertNotIn(USER, output)
-        self.assertEqual(sorted(r["title"] for r in report["report"]["rows"]), ["", "", "☃OK"])
+        row = next(r for r in report["report"]["rows"] if r["ref"] == "2.2")
+        other.unlink()  # A reveal must only reopen the relevant export.
+        options = dict(reveal=row["ref"], tag=row["nameTag"])
+        result, output = run_worker(other, path, **options)
+        self.assertEqual(result, {"name": name})
+        for value in (USER, SECRET, "hidden", "private-token", str(path)):
+            self.assertNotIn(value, output)
+        self.jsonfile({"type": 2}, login(STRONG, "Different account"))
+        result, output = run_worker(other, path, **options)
+        self.assertEqual(result["error"], "read")
+        self.assertNotIn("Different account", output)
 
     def test_no_valid_subset_when_file_two_fails(self):
         damaged = self.root / "damaged.csv"

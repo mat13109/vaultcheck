@@ -22,6 +22,7 @@ ApplicationWindow {
     readonly property color edge: Qt.alpha(theme.foreground, 0.20)
     readonly property color secondary: Qt.alpha(theme.foreground, 0.84)
     readonly property var report: backend.report
+    onActiveChanged: if (!active) backend.hideName()
     readonly property bool ready: report.rows !== undefined
     readonly property bool idle: !ready && !backend.busy
     readonly property bool typing: search.activeFocus
@@ -93,7 +94,8 @@ ApplicationWindow {
         sequence: "Escape"
         enabled: !help.visible
         onActivated: {
-            if (win.typing) { search.text = ""; root.forceActiveFocus() }
+            if (backend.revealed.ref) backend.hideName()
+            else if (win.typing) { search.text = ""; root.forceActiveFocus() }
             else if (!backend.saving) win.closeReport()
         }
     }
@@ -322,9 +324,10 @@ ApplicationWindow {
                     }
                     CheckBox {
                         id: names
+                        objectName: "showNames"
                         checked: true
                         text: qsTr("Show item names")
-                        onToggled: search.clear()
+                        onToggled: { backend.hideName(); search.clear() }
                     }
                 }
                 ListView {
@@ -345,6 +348,7 @@ ApplicationWindow {
                         backend.setSettled(ref, value)
                     }
                     onModelChanged: {
+                        backend.hideName()
                         if (anchorIndex < 0) return
                         const target = anchorIndex
                         anchorIndex = -1
@@ -364,6 +368,7 @@ ApplicationWindow {
                         required property int index
                         readonly property var row: modelData
                         readonly property bool isSettled: !!win.settled[row.ref]
+                        readonly property bool revealing: names.checked && backend.revealed.ref === row.ref
                         width: list.width - 10
                         height: line.implicitHeight + 22
                         color: index % 2 === 0 ? win.panel : "transparent"
@@ -386,14 +391,38 @@ ApplicationWindow {
                             }
                             ColumnLayout {
                                 spacing: 4
+                                Layout.fillWidth: true
+                                Layout.minimumWidth: 0
                                 Label {
+                                    objectName: "title" + result.row.ref
                                     Layout.fillWidth: true
+                                    Layout.minimumWidth: 0
                                     font.bold: true
                                     textFormat: Text.PlainText
-                                    text: names.checked && row.title ? row.title : qsTr("Private item")
-                                    elide: Text.ElideRight
+                                    text: !names.checked ? qsTr("Private item") :
+                                        (result.revealing && backend.revealed.title) || row.title || qsTr("Unnamed item")
+                                    wrapMode: Text.Wrap
                                 }
                                 Note { text: win.details(row) }
+                                Button {
+                                    objectName: "reveal" + result.row.ref
+                                    visible: names.checked && !!result.row.masked
+                                    flat: true
+                                    horizontalPadding: 8
+                                    Material.foreground: theme.accent
+                                    Material.roundedScale: theme.radius
+                                    text: result.revealing ? qsTr("Hide name") : qsTr("Reveal name")
+                                    Accessible.name: text + " #" + result.row.ref
+                                    ToolTip.visible: hovered && !result.revealing && visible
+                                    ToolTip.delay: 400
+                                    ToolTip.text: qsTr("This name contains text that matches a current or old password.")
+                                    onClicked: result.revealing ? backend.hideName() : backend.revealName(result.row.ref)
+                                }
+                                Note {
+                                    visible: result.revealing && backend.revealed.title === ""
+                                    text: qsTr("Could not verify the name. Rescan the original export.")
+                                    color: theme.colors.red
+                                }
                             }
                             ColumnLayout {
                                 spacing: 4

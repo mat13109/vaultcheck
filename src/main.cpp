@@ -36,7 +36,7 @@ int main(int argc, char *argv[]) {
     }
     QGuiApplication app(argc, argv);
     app.setApplicationName("vaultcheck");
-    app.setApplicationVersion("1.1.0");
+    app.setApplicationVersion("1.1.1");
 
     // Matches the window to vaultcheck.desktop, so the compositor (Wayland app_id)
     // and the launcher pick up the installed icon. The compiled-in copy covers

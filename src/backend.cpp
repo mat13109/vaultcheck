@@ -8,6 +8,7 @@
 #include <QJsonObject>
 #include <sys/prctl.h>
 #include <signal.h>
+#include <utility>
 
 namespace {
 QString describe(const QString &code) {
@@ -31,6 +32,42 @@ QString describe(const QString &code) {
         return Backend::tr("Scanner libraries unavailable. Reinstall the pinned dependencies.");
     return Backend::tr("The scan could not finish. No results were saved.");
 }
+
+QProcess *newWorker(QObject *parent) {
+    auto *worker = new QProcess(parent);
+    worker->setStandardErrorFile(QProcess::nullDevice());
+    QProcessEnvironment env;
+    env.insert("LANG", "C.UTF-8");
+    worker->setProcessEnvironment(env);
+    worker->setChildProcessModifier([] { prctl(PR_SET_PDEATHSIG, SIGKILL); });
+    const QDir folder(QCoreApplication::applicationDirPath());
+    const QString script = folder.absoluteFilePath(folder.dirName() == "bin" ?
+        "../share/vaultcheck/audit.py" : "audit.py");
+    worker->setWorkingDirectory(QFileInfo(script).absolutePath());
+    worker->setProgram("/usr/bin/python3");
+    worker->setArguments({"-I", "-B", "-S", script});
+    return worker;
+}
+
+void startWorker(QProcess *worker, const QJsonObject &request) {
+    // Paths and the local marker key travel through a private pipe.
+    worker->start();
+    worker->write(QJsonDocument(request).toJson(QJsonDocument::Compact));
+    worker->closeWriteChannel();
+}
+
+void stopWorker(QProcess *&worker) {
+    if (!worker)
+        return;
+    auto *process = std::exchange(worker, nullptr);
+    process->disconnect(process->parent());
+    if (process->state() != QProcess::NotRunning) {
+        QObject::connect(process, &QProcess::finished, process, &QObject::deleteLater);
+        process->kill();
+    } else {
+        process->deleteLater();
+    }
+}
 }
 
 Backend::Backend(FilePicker *picker, const QString &stateDirectory, const QString &secretTool)
@@ -42,10 +79,8 @@ Backend::Backend(FilePicker *picker, const QString &stateDirectory, const QStrin
 }
 
 Backend::~Backend() {
-    if (m_worker) {
-        m_worker->disconnect(this);
-        m_worker->kill();
-    }
+    stopWorker(m_worker);
+    stopWorker(m_nameWorker);
 }
 
 void Backend::choose() {
@@ -74,17 +109,10 @@ void Backend::scan(const QList<QUrl> &urls, bool online) {
 }
 
 void Backend::clear() {
-    if (m_worker) {
-        m_worker->disconnect(this);
-        auto *worker = m_worker;
-        m_worker = nullptr;
-        if (worker->state() != QProcess::NotRunning) {
-            connect(worker, &QProcess::finished, worker, &QObject::deleteLater);
-            worker->kill();
-        } else {
-            worker->deleteLater();
-        }
-    }
+    stopWorker(m_worker);
+    hideName();
+    m_paths.clear();
+    m_nameTags.clear();
     m_demo = false;
     m_store.reset();
     m_markers.clear();
@@ -95,6 +123,35 @@ void Backend::clear() {
     m_fraction = 0;
     emit changed();
     emit settlementChanged();
+}
+
+void Backend::hideName() {
+    if (m_revealed.isEmpty())
+        return;
+    stopWorker(m_nameWorker);
+    m_revealed.clear();
+    emit revealedChanged();
+}
+
+void Backend::revealName(const QString &ref) {
+    hideName();
+    if (!m_nameTags.contains(ref))
+        return;
+    m_revealed["ref"] = ref;
+    auto *worker = m_nameWorker = newWorker(this);
+    auto finish = [this, worker](bool ok) {
+        m_revealed["title"] = ok ? QJsonDocument::fromJson(worker->readAllStandardOutput()).object()["name"].toString()
+                                 : QString();
+        stopWorker(m_nameWorker);
+        emit revealedChanged();
+    };
+    connect(worker, &QProcess::errorOccurred, this, [finish] { finish(false); });
+    connect(worker, &QProcess::finished, this, [finish](int code, QProcess::ExitStatus status) {
+        finish(!code && status == QProcess::NormalExit);
+    });
+    startWorker(worker, {{"paths", QJsonArray::fromStringList(m_paths)}, {"reveal", ref},
+                         {"key", m_store.key()}, {"tag", m_nameTags.value(ref)}});
+    emit revealedChanged();
 }
 
 QVariantMap Backend::settled() const {
@@ -124,12 +181,7 @@ void Backend::run(const QStringList &paths, bool online, bool sample) {
     clear();
     m_demo = sample;
     m_stage = "reading";
-    auto *worker = m_worker = new QProcess(this);
-    worker->setStandardErrorFile(QProcess::nullDevice());
-    QProcessEnvironment env;
-    env.insert("LANG", "C.UTF-8");
-    worker->setProcessEnvironment(env);
-    worker->setChildProcessModifier([] { prctl(PR_SET_PDEATHSIG, SIGKILL); });
+    auto *worker = m_worker = newWorker(this);
     connect(worker, &QProcess::readyReadStandardOutput, this, &Backend::receive);
     connect(worker, &QProcess::errorOccurred, this, [this] { failed(describe("internal")); });
     connect(worker, &QProcess::finished, this, [this, paths](int code, QProcess::ExitStatus status) {
@@ -147,8 +199,12 @@ void Backend::run(const QStringList &paths, bool online, bool sample) {
             const auto marker = item.take("marker").toString();
             if (!marker.isEmpty())
                 m_markers.insert(item.value("ref").toString(), marker);
+            if (item.contains("nameTag"))
+                m_nameTags.insert(item.value("ref").toString(), item.take("nameTag").toString());
             row = item;
         }
+        if (!m_nameTags.isEmpty())
+            m_paths = paths;
         m_report["rows"] = rows;
         m_report["files"] = paths.size();
         m_pending.clear();
@@ -157,17 +213,9 @@ void Backend::run(const QStringList &paths, bool online, bool sample) {
         emit settlementChanged();
         emit changed();
     });
-    const QDir folder(QCoreApplication::applicationDirPath());
-    const QString script = folder.absoluteFilePath(folder.dirName() == "bin" ?
-        "../share/vaultcheck/audit.py" : "audit.py");
-    worker->setWorkingDirectory(QFileInfo(script).absolutePath());
-    auto start = [this, worker, paths, script, online, sample] {
-        worker->start("/usr/bin/python3", {"-I", "-B", "-S", script});
-        // Paths and the local marker key travel through a private pipe.
-        const QJsonObject request{{"paths", QJsonArray::fromStringList(paths)}, {"online", online},
-                                  {"demo", sample}, {"key", m_store.key()}};
-        worker->write(QJsonDocument(request).toJson(QJsonDocument::Compact));
-        worker->closeWriteChannel();
+    auto start = [this, worker, paths, online, sample] {
+        startWorker(worker, {{"paths", QJsonArray::fromStringList(paths)}, {"online", online},
+                             {"demo", sample}, {"key", m_store.key()}});
     };
     if (sample)
         start();
