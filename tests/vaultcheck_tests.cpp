@@ -1,5 +1,6 @@
 #include <QDir>
 #include <QFile>
+#include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QLocalServer>
@@ -31,6 +32,22 @@ public:
 bool write(const QString &path, const QByteArray &contents) {
     QFile file(path);
     return file.open(QIODevice::WriteOnly) && file.write(contents) == contents.size();
+}
+
+// Exercise the real keyring client protocol without touching the desktop keyring.
+QString fakeKeyring(const QTemporaryDir &dir) {
+    const auto path = dir.filePath("secret-tool");
+    write(path, R"sh(#!/bin/bash
+set -eu
+cd "$(dirname "$0")"
+case "$1" in
+    store)  [[ "$3 $4 $5" = "application vaultcheck key-id" ]] && cat > "$6" ;;
+    lookup) [[ "$2 $3 $4" = "application vaultcheck key-id" ]] && cat "$5" ;;
+    *) exit 1 ;;
+esac
+)sh");
+    QFile::setPermissions(path, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
+    return path;
 }
 
 int lines(const QString &path) {
@@ -204,10 +221,10 @@ private slots:
     }
 
     void rejectsRemoteUrlsAndEncryptedFiles() {
-        Backend backend;
+        QTemporaryDir directory;
+        Backend backend(nullptr, directory.path());
         backend.scan({QUrl("https://example.invalid/export.json")});
         QVERIFY(!backend.busy() && !backend.error().isEmpty());
-        QTemporaryDir directory;
         QString path = directory.path() + "/export.json";
         QVERIFY(write(path, R"({"encrypted":true,"data":"hidden"})"));
         backend.scan({QUrl::fromLocalFile(path)});
@@ -215,6 +232,88 @@ private slots:
         QVERIFY(backend.error().contains("Encrypted"));
         QVERIFY(!backend.error().contains("hidden"));
         QVERIFY(backend.report().isEmpty());
+    }
+
+    void settlementsSurviveRescanAndFollowOnlyTheSameLogin() {
+        QTemporaryDir dir;
+        const auto tool = fakeKeyring(dir);
+        const auto vault = dir.filePath("synthetic.csv");
+        const auto file = dir.filePath("state/settled.json");
+        const auto url = QUrl::fromLocalFile(vault);
+        const QByteArray header = "folder,type,name,login_username,login_password\n";
+        const QByteArray mail = "Work,login,Mail,a@example.invalid,fictional!\n";
+        const QByteArray other = "Home,login,Mail,a@example.invalid,fictional!\n";
+        QVERIFY(write(vault, header + mail + other));
+        {
+            Backend backend(nullptr, dir.filePath("state"), tool);
+            backend.scan({url});
+            QTRY_VERIFY(!backend.busy());
+            QVERIFY(backend.error().isEmpty());
+            QVERIFY(!backend.report()["rows"].toList().first().toMap().contains("marker"));
+            backend.setSettled("unused", true);
+            QVERIFY(!QFile::exists(file));
+            backend.setSettled("1", true);
+            QTRY_VERIFY(!backend.saving());
+            QVERIFY(!backend.temporary());
+            QCOMPARE(backend.settled().keys(), QStringList{"1"});
+        }
+        QFile saved(file);
+        QVERIFY(saved.open(QIODevice::ReadOnly));
+        QVERIFY(!(saved.permissions() & (QFile::ReadGroup | QFile::ReadOther)));
+        const auto bytes = saved.readAll();
+        const auto json = QJsonDocument::fromJson(bytes).object();
+        QCOMPARE(json["items"].toArray().size(), 1);
+        QVERIFY(!bytes.contains("Mail") && !bytes.contains("Work") && !bytes.contains("example.invalid"));
+        QVERIFY(!bytes.contains("fictional!") && !bytes.contains("synthetic.csv"));
+        QFile key(dir.filePath(json["keyId"].toString()));
+        QVERIFY(key.open(QIODevice::ReadOnly));
+        const auto keyData = key.readAll();
+        QCOMPARE(keyData.size(), 64);
+        QVERIFY(!bytes.contains(keyData));
+        Backend backend(nullptr, dir.filePath("state"), tool);
+        QVERIFY(write(vault, header + other + mail));
+        backend.scan({url});
+        QTRY_VERIFY(!backend.busy());
+        QCOMPARE(backend.settled().keys(), QStringList{"2"});
+        QVERIFY(write(vault, header + other + "Work,login,Mail,a@example.invalid,different!\n"));
+        backend.scan({url});
+        QTRY_VERIFY(!backend.busy());
+        QVERIFY(backend.settled().isEmpty());
+        QVERIFY(write(vault, header + mail));
+        backend.scan({url});
+        QTRY_VERIFY(!backend.busy());
+        QCOMPARE(backend.settled().keys(), QStringList{"1"});
+        backend.setSettled("1", false);
+        QVERIFY(backend.settled().isEmpty());
+        backend.scan({url});
+        QTRY_VERIFY(!backend.busy());
+        QVERIFY(!backend.temporary() && backend.settled().isEmpty());
+        QCOMPARE(readCatalog(file)["items"].toArray().size(), 0);
+    }
+
+    void inaccessibleSettlementsAreTemporaryAndDoNotOverwrite() {
+        QTemporaryDir dir;
+        const auto vault = dir.filePath("synthetic.csv");
+        const auto file = dir.filePath("settled.json");
+        QVERIFY(write(vault, "type,name,login_password\nlogin,Phone,example!\n"));
+        const auto url = QUrl::fromLocalFile(vault);
+        Backend backend(nullptr, dir.path(), dir.filePath("missing"));
+        backend.scan({url});
+        QTRY_VERIFY(!backend.busy());
+        backend.setSettled("1", true);
+        QTRY_VERIFY(!backend.saving());
+        QVERIFY(backend.temporary());
+        QVERIFY(!QFile::exists(file));
+        QCOMPARE(backend.settled().keys(), QStringList{"1"});
+        QVERIFY(write(file, "broken"));
+        backend.scan({url});
+        QTRY_VERIFY(!backend.busy());
+        QVERIFY(backend.temporary() && backend.settled().isEmpty());
+        backend.setSettled("1", true);
+        QCOMPARE(backend.settled().keys(), QStringList{"1"});
+        QFile check(file);
+        QVERIFY(check.open(QIODevice::ReadOnly));
+        QCOMPARE(check.readAll(), "broken");
     }
 
     void themeFallsBack() {
@@ -411,9 +510,10 @@ private slots:
         QCoreApplication::installTranslator(&translator);
         Theme theme(dir.path());
         TestPicker picker;
-        Backend backend(&picker);
+        Backend backend(&picker, dir.path(), fakeKeyring(dir));
         const auto example = dir.path() + "/test vault.csv";
-        QVERIFY(write(example, "type,name,login_password\nlogin,Mail,aTestOnly!\nlogin,Games,aTestOnly!\n"));
+        QVERIFY(write(example, "folder,type,name,login_password\n,login,Mail,aTestOnly!\n,login,Games,aTestOnly!\n"
+                               "Recycle Bin/Child,login,Ignore,aTestOnly!\n"));
         picker.chosen = {QUrl::fromLocalFile(example)};
 
         QQmlApplicationEngine engine;
@@ -439,7 +539,36 @@ private slots:
         QTRY_VERIFY(!backend.busy());
         QVERIFY(backend.error().isEmpty());
         QCOMPARE(backend.report()["rows"].toList().size(), 2);
+        QCOMPARE(backend.report()["excluded"].toInt(), 1);
         QVERIFY(!backend.report()["online"].toBool());
+        auto *list = item(window->contentItem(), "items");
+        QVERIFY(list);
+        auto click = [&](const QString &name) {
+            // Wait for the new delegates to get their final positions before clicking.
+            QSignalSpy frame(window, &QQuickWindow::frameSwapped);
+            window->update();
+            QVERIFY(frame.wait());
+            auto *target = item(window->contentItem(), name);
+            QVERIFY2(target && target->isVisible(), qPrintable(name));
+            QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier,
+                              target->mapToScene(target->boundingRect().center()).toPoint());
+        };
+        QTRY_VERIFY(item(list, "settle1"));
+        click("settle1");
+        QTRY_COMPARE(list->property("count").toInt(), 1);
+        QCOMPARE(backend.settled().keys(), QStringList{"1"});
+        click("category1");
+        QTRY_COMPARE(list->property("count").toInt(), 1);
+        click("category5");
+        QTRY_COMPARE(list->property("count").toInt(), 2);
+        click("category6");
+        QTRY_COMPARE(list->property("count").toInt(), 1);
+        QTRY_VERIFY(item(list, "settle1"));
+        QCOMPARE(item(list, "settle1")->property("text").toString(), "Restore");
+        click("settle1");
+        QTRY_COMPARE(list->property("count").toInt(), 0);
+        click("category0");
+        QTRY_COMPARE(list->property("count").toInt(), 2);
         QTest::keyClick(window, Qt::Key_F, Qt::ControlModifier);
         QTRY_VERIFY(item(window->contentItem(), "search")->hasActiveFocus());
         QTest::keyClick(window, Qt::Key_G);
@@ -463,17 +592,36 @@ private slots:
         QTest::keyClick(window, Qt::Key_T);
         QTRY_VERIFY(!backend.busy());
         QVERIFY(backend.demo());
-        auto *list = item(window->contentItem(), "items");
-        QVERIFY(list);
         QTRY_COMPARE(list->property("count").toInt(), 5);
         auto *filter = item(window->contentItem(), "category1");
         QVERIFY(filter);
         QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, filter->mapToScene(filter->boundingRect().center()).toPoint());
         QTRY_COMPARE(list->property("count").toInt(), 2);
+        QTRY_VERIFY(item(list, "settle1"));
+        click("settle1");
+        QTRY_COMPARE(list->property("count").toInt(), 1);
+        QCOMPARE(readCatalog(dir.filePath("settled.json"))["items"].toArray().size(), 0);
         QTest::keyClick(window, Qt::Key_Escape);
         QTRY_VERIFY(backend.report().isEmpty());
         QCOMPARE(button->property("contentItem").value<QQuickItem *>()->property("color").value<QColor>(),
                  theme.accentForeground());
+
+        // The first save can finish asynchronously while the user is deep in a list.
+        QVERIFY(QFile::remove(dir.filePath("settled.json")));
+        QByteArray batch = "type,name,login_password\n";
+        for (int i = 1; i <= 45; ++i)
+            batch += "login,Item" + QByteArray::number(i) + ",weak\n";
+        QVERIFY(write(example, batch));
+        backend.scan(picker.chosen);
+        QTRY_COMPARE(list->property("count").toInt(), 45);
+        QVERIFY(QMetaObject::invokeMethod(list, "positionViewAtIndex", Q_ARG(int, 20), Q_ARG(int, 0)));
+        QTRY_VERIFY(item(list, "settle22"));
+        click("settle22");
+        QTRY_COMPARE(list->property("count").toInt(), 44);
+        QTRY_VERIFY(item(list, "settle23"));
+        QVERIFY(list->property("contentY").toReal() > 1000);
+        QTest::keyClick(window, Qt::Key_Escape);
+        QTRY_VERIFY(backend.report().isEmpty());
 
         auto *help = window->findChild<QObject *>("help");
         QTest::keyClick(window, '?');

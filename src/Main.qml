@@ -26,16 +26,20 @@ ApplicationWindow {
     readonly property bool idle: !ready && !backend.busy
     readonly property bool typing: search.activeFocus
     readonly property var rows: ready ? report.rows : []
+    readonly property var settled: backend.settled
+    readonly property var openRows: rows.filter(r => !settled[r.ref])
     readonly property var groups: [
-        rows.filter(r => r.priority > 0),
-        rows.filter(r => r.exact > 0).sort((a,b) => a.exact - b.exact),
-        rows.filter(r => r.similar > 0).sort((a,b) => a.similar - b.similar),
-        rows.filter(r => r.weak),
-        rows.filter(r => r.hits > 0),
-        rows
+        openRows.filter(r => r.priority > 0),
+        openRows.filter(r => r.exact > 0).sort((a,b) => a.exact - b.exact),
+        openRows.filter(r => r.similar > 0).sort((a,b) => a.similar - b.similar),
+        openRows.filter(r => r.weak),
+        openRows.filter(r => r.hits > 0),
+        rows,
+        rows.filter(r => settled[r.ref])
     ]
     property int category: 0
-    readonly property var titles: [qsTr("Review"), qsTr("Reused"), qsTr("Similar"), qsTr("Weak"), qsTr("Exposed"), qsTr("All")]
+    readonly property var titles: [qsTr("Review"), qsTr("Reused"), qsTr("Similar"), qsTr("Weak"),
+        qsTr("Exposed"), qsTr("All"), qsTr("Settled")]
     readonly property var times: [qsTr("Under 1 sec"), qsTr("Under 1 min"), qsTr("Under 1 hour"),
         qsTr("Under 1 day"), qsTr("Under 1 year"), qsTr("1 year or more")]
     readonly property var reasons: ({
@@ -56,6 +60,7 @@ ApplicationWindow {
         return parts.length ? parts.join("  ·  ") : qsTr("No flags")
     }
     function reset() {
+        list.anchorIndex = -1
         search.text = ""
         names.checked = true
         online.checked = false
@@ -89,7 +94,7 @@ ApplicationWindow {
         enabled: !help.visible
         onActivated: {
             if (win.typing) { search.text = ""; root.forceActiveFocus() }
-            else win.closeReport()
+            else if (!backend.saving) win.closeReport()
         }
     }
 
@@ -130,7 +135,7 @@ ApplicationWindow {
                 Label {
                     visible: !backend.busy
                     color: theme.accent
-                    text: backend.demo ? qsTr("Self-test passed · sample data") :
+                    text: backend.saving ? qsTr("Saving…") : backend.demo ? qsTr("Self-test passed · sample data") :
                         (win.ready ? (win.report.online ? qsTr("Online check") : qsTr("Offline scan")) :
                          (online.checked ? qsTr("Online check") : qsTr("Offline scan")))
                 }
@@ -141,6 +146,7 @@ ApplicationWindow {
                 }
                 Button {
                     visible: win.ready
+                    enabled: !backend.saving
                     objectName: "clear"
                     text: qsTr("Clear")
                     onClicked: win.closeReport()
@@ -252,7 +258,8 @@ ApplicationWindow {
                     font.bold: true
                     font.pixelSize: 17
                     text: win.ready ? qsTr("Logins checked %1   ·   Distinct passwords %2   ·   Empty logins skipped %3")
-                        .arg(win.rows.length).arg(win.report.distinct).arg(win.report.skipped) : ""
+                        .arg(win.rows.length).arg(win.report.distinct).arg(win.report.skipped) +
+                        (win.report.excluded ? qsTr("   ·   Recycle Bin skipped %1").arg(win.report.excluded) : "") : ""
                 }
                 Note {
                     visible: win.ready && win.report.files > 1
@@ -263,11 +270,16 @@ ApplicationWindow {
                     color: theme.colors.red
                     text: qsTr("Incomplete breach check. Passwords still unchecked %1. Retry later.").arg(win.report.unchecked || 0)
                 }
+                Note {
+                    visible: backend.temporary
+                    color: theme.colors.red
+                    text: qsTr("Saved choices unavailable. Changes apply to this scan only. Check your keyring and local storage.")
+                }
                 RowLayout {
                     Layout.fillWidth: true
                     spacing: 7
                     Repeater {
-                        model: 6
+                        model: win.titles.length
                         delegate: Button {
                             id: tab
                             required property int index
@@ -277,7 +289,7 @@ ApplicationWindow {
                             Layout.preferredWidth: 1
                             Layout.minimumWidth: 0
                             implicitHeight: 68
-                            onClicked: { win.category = index; list.positionViewAtBeginning() }
+                            onClicked: { list.anchorIndex = -1; win.category = index; list.positionViewAtBeginning() }
                             background: Rectangle {
                                 color: win.category === tab.index ? Qt.alpha(theme.accent, 0.15) : win.panel
                                 border.color: parent.activeFocus || win.category === tab.index ? theme.accent : win.edge
@@ -306,7 +318,7 @@ ApplicationWindow {
                         objectName: "search"
                         Layout.fillWidth: true
                         placeholderText: names.checked ? qsTr("Filter by item name or number") : qsTr("Filter by item number")
-                        onTextChanged: list.positionViewAtBeginning()
+                        onTextChanged: { list.anchorIndex = -1; list.positionViewAtBeginning() }
                     }
                     CheckBox {
                         id: names
@@ -322,14 +334,36 @@ ApplicationWindow {
                     Layout.fillHeight: true
                     clip: true
                     spacing: 2
+                    // Replacing a filtered array resets ListView to the top. Keep the
+                    // first visible row in place while working through a long report.
+                    property int anchorIndex: -1
+                    property real anchorOffset: 0
+                    function changeSettlement(ref, value) {
+                        anchorIndex = indexAt(width / 2, contentY + spacing + 1)
+                        const first = itemAtIndex(anchorIndex)
+                        anchorOffset = first ? contentY - first.y : 0
+                        backend.setSettled(ref, value)
+                    }
+                    onModelChanged: {
+                        if (anchorIndex < 0) return
+                        const target = anchorIndex
+                        anchorIndex = -1
+                        forceLayout()
+                        if (count) {
+                            positionViewAtIndex(Math.min(target, count - 1), ListView.Beginning)
+                            if (!atYEnd) contentY += anchorOffset
+                        }
+                    }
                     model: win.groups[win.category].filter(r =>
                         r.ref.includes(search.text.trim()) ||
                         (names.checked && r.title.toLowerCase().includes(search.text.trim().toLowerCase())))
                     ScrollBar.vertical: ScrollBar {}
                     delegate: Rectangle {
+                        id: result
                         required property var modelData
                         required property int index
                         readonly property var row: modelData
+                        readonly property bool isSettled: !!win.settled[row.ref]
                         width: list.width - 10
                         height: line.implicitHeight + 22
                         color: index % 2 === 0 ? win.panel : "transparent"
@@ -374,6 +408,16 @@ ApplicationWindow {
                                     text: row.estimate < 0 ? "" : qsTr("Est. %1").arg(win.times[row.estimate])
                                 }
                             }
+                            Button {
+                                objectName: "settle" + result.row.ref
+                                enabled: !backend.saving
+                                text: result.isSettled ? qsTr("Restore") : qsTr("Settle")
+                                Accessible.name: text + " #" + result.row.ref
+                                flat: true
+                                Material.foreground: theme.accent
+                                Material.roundedScale: theme.radius
+                                onClicked: list.changeSettlement(result.row.ref, !result.isSettled)
+                            }
                         }
                     }
                     Note {
@@ -381,11 +425,13 @@ ApplicationWindow {
                         width: parent.width - 32
                         horizontalAlignment: Text.AlignHCenter
                         visible: list.count === 0
-                        text: search.text.length ? qsTr("No matching items") : qsTr("No findings in this category")
+                        text: search.text.length ? qsTr("No matching items") :
+                            win.category === 6 ? qsTr("Use Settle on a login to move it here.") : qsTr("No findings in this category")
                     }
                 }
                 Note {
-                    text: qsTr("Start with exposed, reused and weak passwords. Generate a different password for each account.") +
+                    text: (win.category === 6 ? qsTr("Settled logins are still checked. Restore brings them back to the relevant tabs.") :
+                        qsTr("Start with exposed, reused and weak passwords. Generate a different password for each account.")) +
                         (backend.demo ? "" : " " + qsTr("Delete plaintext exports when finished."))
                 }
             }
@@ -409,7 +455,7 @@ ApplicationWindow {
         background: Rectangle { color: theme.background; border.color: win.edge; radius: theme.radius }
         ColumnLayout {
             width: help.availableWidth
-            spacing: 14
+            spacing: 10
             LayoutMirroring.enabled: win.rtl
             LayoutMirroring.childrenInherit: true
             Label { text: qsTr("Reading your results"); font.bold: true; font.pixelSize: 21 }
@@ -417,6 +463,8 @@ ApplicationWindow {
             Note { text: qsTr("Strength uses zxcvbn from 0 to 4. Scores below 3, repetition and very short passwords count as weak. Review also flags lengths below 15 and matches in exported history.") }
             Note { text: qsTr("Times are rough zxcvbn estimates at 10,000 guesses per second. Actual risk depends on how each service protects passwords.") }
             Note { text: qsTr("Breach checks are optional. A match means this password has appeared in a leak. It cannot identify which account was exposed.") }
+            Note { text: qsTr("Settle hides a login from the findings tabs until its password changes. Use Restore in Settled or All. Choices stay on this device.") }
+            Note { text: qsTr("Recycle Bin folders and their subfolders are always skipped.") }
             Note { text: qsTr("Ctrl+O  Choose files     T  Self-test     Ctrl+F  Filter     F1  Help") }
             Note { text: qsTr("Esc  Clear or cancel     Ctrl+Q  Quit") }
             Button { Layout.alignment: Qt.AlignRight; text: qsTr("Close"); onClicked: help.close() }

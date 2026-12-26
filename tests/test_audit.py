@@ -27,11 +27,11 @@ def login(pw, name="Account"):
 
 
 def local(*values, online=False):
-    return audit.audit([audit.Login(str(i), "Service", p) for i, p in enumerate(values)], set(), online)
+    return audit.audit([audit.Login(str(i), "Service", p) for i, p in enumerate(values)], set(), online=online)
 
 
 def run_worker(*paths):
-    request = json.dumps(dict(paths=list(map(str, paths))))
+    request = json.dumps(dict(paths=list(map(str, paths)), key="ab" * 32))
     proc = subprocess.run([sys.executable, "-IBS", str(WORKER)], input=request, capture_output=True,
                           text=True, timeout=15, check=True)
     if proc.stderr:
@@ -62,13 +62,13 @@ class Formats(unittest.TestCase):
 
     def test_bom_json_types_and_skipped(self):
         path = self.jsonfile({"type": 2}, {"type": 3}, {"type": 4}, {"type": 5}, login(None), login(STRONG))
-        report = audit.audit(*audit.load([path]), False)
+        report = audit.audit(*audit.load([path]))
         self.assertEqual(report["skipped"], 1)
         self.assertEqual(report["rows"][0]["ref"], "6")
 
     def test_csv_quotes_newlines_spaces_unicode(self):
         items = ['  🎨café, "a"\r\nrow  ', "Ab\nC", " leading", "trailing ", "123456", "🔑"]
-        entries, _ = audit.load([self.csvfile(*items)])
+        entries, _, _ = audit.load([self.csvfile(*items)])
         self.assertEqual([e.password for e in entries], items)
 
     def test_archived_vault_no_extraction(self):
@@ -104,9 +104,61 @@ class Formats(unittest.TestCase):
     def test_history(self):
         a = login("new value")
         a["passwordHistory"] = [{"password": STRONG}, {"password": None}]
-        report = audit.audit(*audit.load([self.jsonfile(a, login(STRONG))]), False)
+        report = audit.audit(*audit.load([self.jsonfile(a, login(STRONG))]))
         self.assertEqual(report["history"], 1)
         self.assertEqual([r["ref"] for r in report["rows"] if "history" in r["reasons"]], ["2"])
+
+    def test_recycle_bin_removed_before_all_checks(self):
+        data = {"folders": [{"id": "a", "name": "Recycle Bin"},
+                            {"id": "b", "name": "Recycle Bin/Old/Accounts"},
+                            {"id": "c", "name": "Recycle Bin backups"}],
+                "items": [dict(login(STRONG), folderId="a", passwordHistory=[{"password": STRONG}]),
+                          dict(login(STRONG + "!"), folderId="b"),
+                          dict(login(STRONG), folderId="c")]}
+        path = self.root / "vault.zip"
+        with zipfile.ZipFile(path, "w") as archive:
+            archive.writestr("vault.json", json.dumps(data))
+        with patch.object(audit, "lookup", return_value={}) as lookup:
+            report = audit.audit(*audit.load([path]), online=True)
+        lookup.assert_called_once_with(hashlib.sha1(STRONG.encode()).hexdigest().upper()[:5])
+        self.assertEqual((report["excluded"], report["history"], report["skipped"]), (2, 0, 0))
+        row, = report["rows"]
+        self.assertEqual((row["ref"], row["priority"], row["exact"], row["similar"]), ("3", 0, 0, 0))
+
+    def test_folder_scope_csv_and_multi_file_refs(self):
+        path = self.root / "folders.json"
+        path.write_text(json.dumps({"folders": [{"id": "old", "name": "Recycle Bin/A"}],
+                                    "items": [dict(login(STRONG), folderId="old"), login("secret1")]}))
+        other = self.jsonfile(dict(login("secret2"), folderId="old"))
+        csv_path = self.root / "export.csv"
+        csv_path.write_text("folder,type,name,login_password\nRecycle Bin,login,Old,old\n"
+                            "Personal/recycle BIN/Sub,login,Old,old\nMy Recycle Bin,login,New,new\n"
+                            "Recycle Bins,login,Mail,pw\n,login,Recycle Bin,pw2\n")
+        report = audit.audit(*audit.load([path, other, csv_path]))
+        self.assertEqual(report["excluded"], 3)
+        self.assertEqual({row["ref"] for row in report["rows"]}, {"1.2", "2.1", "3.3", "3.4", "3.5"})
+
+    def test_only_excluded_is_not_a_pass(self):
+        path = self.root / "excluded.csv"
+        path.write_text("folder,type,name,login_password\nRecycle Bin/Foo,login,Old,old\n")
+        result, _ = run_worker(path)
+        self.assertEqual(result["error"], "excluded")
+
+    def test_markers_are_private_and_follow_login_and_password(self):
+        original = dict(login(STRONG), id="stable-id")
+        result, output = run_worker(self.jsonfile(original))
+        marker = result["report"]["rows"][0]["marker"]
+        self.assertRegex(marker, "^[0-9a-f]{64}$")
+        for secret in ("stable-id", STRONG, "ab" * 32, USER, hashlib.sha256(STRONG.encode()).hexdigest()):
+            self.assertNotIn(secret, output)
+        result, _ = run_worker(self.jsonfile(dict(original, id="other"), dict(original, name="Renamed")))
+        markers = {row["ref"]: row["marker"] for row in result["report"]["rows"]}
+        self.assertEqual(markers["2"], marker)
+        self.assertNotEqual(markers["1"], marker)
+        result, _ = run_worker(self.jsonfile(dict(login(STRONG + " "), id="stable-id")))
+        self.assertNotEqual(result["report"]["rows"][0]["marker"], marker)
+        entry = audit.Login("1", "Mail", STRONG, USER)
+        self.assertNotEqual(entry.marker(b"a"), entry.marker(b"b"))
 
     def test_titles_are_filtered(self):
         path = self.jsonfile(login(STRONG, "pasted " + STRONG), login("abc", USER), login("hi", "☃\n\u202eOK"))
@@ -144,7 +196,7 @@ class Formats(unittest.TestCase):
     def test_no_logins_is_not_a_pass(self):
         for items in [[], [login(None)], [{"type": 2}]]:
             with self.assertRaisesRegex(audit.AuditError, "empty"):
-                audit.audit(*audit.load([self.jsonfile(*items)]), False)
+                audit.audit(*audit.load([self.jsonfile(*items)]))
 
     def test_size_limits(self):
         with patch.object(audit, "LIMIT", 64), self.assertRaisesRegex(audit.AuditError, "size"):

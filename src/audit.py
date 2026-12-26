@@ -1,6 +1,7 @@
-"""Private, read-only Bitwarden audit worker. Only fixed findings and item labels leave this process."""
+"""Read-only Bitwarden audit worker. Returns findings, safe labels and opaque settlement markers."""
 import csv
 import hashlib
+import hmac
 import http.client
 import io
 import json
@@ -60,6 +61,14 @@ class Login:
     password: str
     username: str = ""
     uris: tuple = ()
+    item_id: str = ""
+    folder: str = ""
+
+    def marker(self, key):
+        # Export positions change between scans. CSV has no Bitwarden item IDs.
+        identity = self.item_id or [self.folder, self.name, self.username, self.uris]
+        data = json.dumps([identity, self.password], ensure_ascii=False).encode()
+        return hmac.digest(key, data, "sha256").hex()
 
 
 def string(value):
@@ -86,6 +95,10 @@ def unique_object(pairs):
     return result
 
 
+def in_recycle_bin(path):
+    return any(part.strip().casefold() == "recycle bin" for part in path.split("/"))
+
+
 def parse_json(text, history):
     data = json.loads(text, object_pairs_hook=unique_object)
     if not isinstance(data, dict):
@@ -94,12 +107,25 @@ def parse_json(text, history):
         raise AuditError("encrypted")
     if not isinstance(data.get("items"), list):
         raise AuditError("format")
+    excluded = set()
+    for folder in array(data.get("folders")):
+        if not isinstance(folder, dict):
+            raise AuditError("format")
+        folder_id = string(folder.get("id"))
+        if folder_id and in_recycle_bin(string(folder.get("name"))):
+            excluded.add(folder_id)
     for number, item in enumerate(data["items"], 1):
         if not isinstance(item, dict) or type(item.get("type")) is not int:
             raise AuditError("format")
         if item["type"] in (2, 3, 4, 5):
             continue
-        if item["type"] != 1 or not isinstance(item.get("login"), dict):
+        if item["type"] != 1:
+            raise AuditError("format")
+        folder_id = string(item.get("folderId"))
+        if folder_id in excluded:
+            yield None
+            continue
+        if not isinstance(item.get("login"), dict):
             raise AuditError("format")
         login = item["login"]
         for old in array(item.get("passwordHistory")):
@@ -109,7 +135,7 @@ def parse_json(text, history):
                 history.add(past)
         uris = tuple(string(u.get("uri")) for u in array(login.get("uris")) if isinstance(u, dict))
         yield Login(str(number), string(item.get("name")), string(login.get("password")),
-                    string(login.get("username")), uris)
+                    string(login.get("username")), uris, string(item.get("id")), folder_id)
 
 
 def parse_csv(text):
@@ -126,8 +152,12 @@ def parse_csv(text):
             continue
         if kind != "login":
             raise AuditError("format")
+        folder = row.get("folder", "")
+        if in_recycle_bin(folder):
+            yield None
+            continue
         yield Login(str(number), row["name"], row["login_password"], row.get("login_username", ""),
-                    tuple(row.get("login_uri", "").split(",")))
+                    tuple(row.get("login_uri", "").split(",")), folder=folder)
 
 
 def read_export(path):
@@ -163,11 +193,15 @@ def load(paths):
     if not paths or len(paths) > 32:
         raise AuditError("size")
     entries, history = [], set()
+    excluded = 0
     for pos, path in enumerate(paths, 1):
         try:
             kind, text = read_export(path)
             parsed = parse_json(text, history) if kind == ".json" else parse_csv(text)
             for entry in parsed:
+                if entry is None:
+                    excluded += 1
+                    continue
                 if len(entries) >= MAX_LOGINS or len(entry.password) > MAX_LENGTH:
                     raise AuditError("size")
                 if len(paths) > 1:
@@ -179,7 +213,7 @@ def load(paths):
             raise AuditError("read", pos) from None
         except (ValueError, csv.Error, zipfile.BadZipFile, RecursionError, RuntimeError, EOFError):
             raise AuditError("format", pos) from None
-    return entries, history
+    return entries, history, excluded
 
 
 def normalize(value):
@@ -358,13 +392,13 @@ def safe_title(name, secrets_by_length):
     return title
 
 
-def audit(entries, history, online, progress=lambda *_: None):
+def audit(entries, history, excluded=0, *, online=False, progress=lambda *_: None, key=None):
     grouped, secrets_by_length = defaultdict(list), defaultdict(set)
     for entry in entries:
         if entry.password:
             grouped[entry.password].append(entry.ref)
     if not grouped:
-        raise AuditError("empty")
+        raise AuditError("excluded" if excluded else "empty")
     for value in set(grouped) | history:
         if len(value) <= 100:
             secrets_by_length[len(value)].add(value)
@@ -380,6 +414,7 @@ def audit(entries, history, online, progress=lambda *_: None):
         if pw in history:
             reasons.append("history")
         rows.append(dict(ref=entry.ref, title=safe_title(entry.name, secrets_by_length),
+                         marker=entry.marker(key) if key else entry.ref,
                          score=score, reasons=reasons, estimate=estimate, exact=reused.get(entry.ref, 0)))
     similar = similar_groups(grouped, progress)
     hits = breaches(grouped, progress) if online else {}
@@ -397,7 +432,7 @@ def audit(entries, history, online, progress=lambda *_: None):
             row["priority"] = 0
     rows.sort(key=lambda r: (-r["priority"], -r["hits"], r["exact"] or MAX_LOGINS,
                              r["similar"] or MAX_LOGINS, r["score"]))
-    return dict(rows=rows, skipped=len(entries)-len(rows), distinct=len(grouped),
+    return dict(rows=rows, skipped=len(entries)-len(rows), excluded=excluded, distinct=len(grouped),
                 history=len(history), online=online, unchecked=len(grouped)-len(hits) if online else 0)
 
 
@@ -406,10 +441,13 @@ def demo(progress):
         ("Cloud Mail", "password"), ("Studio", "password"),
         ("North Books", "citrus-train#2025"), ("Green Tickets", "Citrus-Train#2026"),
         ("Photo Club", "9nL^4ZRW+J$Ek4y^6p"), ("Forum", "123456"), ("Passkey", "")]]}
-    entries = list(parse_json(json.dumps(data), set()))
-    report = audit(entries, {"citrus-train#2025"}, False, progress)
+    data["folders"] = [{"id": "old", "name": "Recycle Bin/Old accounts"}]
+    data["items"].append({"type": 1, "folderId": "old", "name": "Old mail", "login": {"password": "password"}})
+    parsed = list(parse_json(json.dumps(data), set()))
+    report = audit([e for e in parsed if e], {"citrus-train#2025"}, parsed.count(None), progress=progress)
     rows = report["rows"]
-    if not (report["skipped"] == 1 and len(rows) == 6 and sum(bool(r["exact"]) for r in rows) == 2
+    if not (report["excluded"] == 1 and report["skipped"] == 1 and len(rows) == 6
+            and sum(bool(r["exact"]) for r in rows) == 2
             and sum(bool(r["similar"]) for r in rows) == 2 and sum(r["weak"] for r in rows) >= 3
             and sum("history" in r["reasons"] for r in rows) == 1 and any(not r["priority"] for r in rows)):
         raise AuditError("demo")
@@ -428,7 +466,8 @@ def run():
         sample = request.get("demo") is True
         online = not sample and request.get("online") is True
         restrict(online)
-        report = demo(progress) if sample else audit(*load(request["paths"]), online, progress)
+        report = demo(progress) if sample else audit(*load(request["paths"]), online=online, progress=progress,
+                                                    key=bytes.fromhex(request.get("key", "")))
         send(report=report, demo=sample)
     except AuditError as error:
         send(error=error.args[0], file=error.args[1] if len(error.args) > 1 else 0)

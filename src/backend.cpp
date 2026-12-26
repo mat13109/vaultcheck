@@ -21,6 +21,8 @@ QString describe(const QString &code) {
         return Backend::tr("Choose a Bitwarden ZIP with one top-level JSON file.");
     if (code == "empty")
         return Backend::tr("No login passwords found. Empty passwords and other item types are skipped.");
+    if (code == "excluded")
+        return Backend::tr("No login passwords left to check after skipping Recycle Bin and its subfolders.");
     if (code == "size")
         return Backend::tr("Export too large. Try a smaller batch or see the limits in the guide.");
     if (code == "isolation")
@@ -31,7 +33,8 @@ QString describe(const QString &code) {
 }
 }
 
-Backend::Backend(FilePicker *picker) : m_picker(picker ? picker : new PortalFilePicker(this)) {
+Backend::Backend(FilePicker *picker, const QString &stateDirectory, const QString &secretTool)
+    : m_picker(picker ? picker : new PortalFilePicker(this)), m_store(stateDirectory, secretTool) {
     connect(m_picker, &FilePicker::openSelected, this, [this](const QList<QUrl> &urls) {
         emit picked(urls);
     });
@@ -83,12 +86,32 @@ void Backend::clear() {
         }
     }
     m_demo = false;
+    m_store.reset();
+    m_markers.clear();
     m_pending.clear();
     m_report.clear();
     m_error.clear();
     m_stage.clear();
     m_fraction = 0;
     emit changed();
+    emit settlementChanged();
+}
+
+QVariantMap Backend::settled() const {
+    QVariantMap result;
+    for (auto it = m_markers.cbegin(); it != m_markers.cend(); ++it) {
+        if (m_store.contains(it.value()))
+            result.insert(it.key(), true);
+    }
+    return result;
+}
+
+void Backend::setSettled(const QString &ref, bool value) {
+    if (busy() || saving() || !m_markers.contains(ref))
+        return;
+    m_store.set(m_markers.value(ref), value, [this] { emit settlementChanged(); });
+    if (saving())
+        emit settlementChanged();
 }
 
 void Backend::failed(const QString &message) {
@@ -118,21 +141,38 @@ void Backend::run(const QStringList &paths, bool online, bool sample) {
             return;
         }
         m_report = m_pending.value("report").toMap();
+        QVariantList rows = m_report.value("rows").toList();
+        for (auto &row : rows) {
+            auto item = row.toMap();
+            const auto marker = item.take("marker").toString();
+            if (!marker.isEmpty())
+                m_markers.insert(item.value("ref").toString(), marker);
+            row = item;
+        }
+        m_report["rows"] = rows;
         m_report["files"] = paths.size();
         m_pending.clear();
         m_worker->deleteLater();
         m_worker = nullptr;
+        emit settlementChanged();
         emit changed();
     });
     const QDir folder(QCoreApplication::applicationDirPath());
     const QString script = folder.absoluteFilePath(folder.dirName() == "bin" ?
         "../share/vaultcheck/audit.py" : "audit.py");
     worker->setWorkingDirectory(QFileInfo(script).absolutePath());
-    worker->start("/usr/bin/python3", {"-I", "-B", "-S", script});
-    // Export paths travel through a private pipe, never in the worker's command line.
-    const QJsonObject request{{"paths", QJsonArray::fromStringList(paths)}, {"online", online}, {"demo", sample}};
-    worker->write(QJsonDocument(request).toJson(QJsonDocument::Compact));
-    worker->closeWriteChannel();
+    auto start = [this, worker, paths, script, online, sample] {
+        worker->start("/usr/bin/python3", {"-I", "-B", "-S", script});
+        // Paths and the local marker key travel through a private pipe.
+        const QJsonObject request{{"paths", QJsonArray::fromStringList(paths)}, {"online", online},
+                                  {"demo", sample}, {"key", m_store.key()}};
+        worker->write(QJsonDocument(request).toJson(QJsonDocument::Compact));
+        worker->closeWriteChannel();
+    };
+    if (sample)
+        start();
+    else
+        m_store.open(start);
     emit changed();
 }
 
