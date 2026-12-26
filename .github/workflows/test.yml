@@ -1,0 +1,37 @@
+name: Test
+
+on:
+  pull_request:
+  push:
+    branches: [main, master]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Build and test
+    runs-on: ubuntu-latest
+    container: archlinux:latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Install git for the checkout
+        run: pacman -Syu --noconfirm --needed git
+
+      - uses: actions/checkout@v4
+
+      - name: Install build and test dependencies
+        run: pacman -S --noconfirm --needed base-devel cmake dbus qt6-base qt6-declarative qt6-svg libseccomp python uv ttf-dejavu
+
+      - name: Set up a user for offscreen tests
+        run: |
+          useradd -m tester
+          chown -R tester .
+
+      - name: Install locked scanner dependencies
+        run: su tester -c 'uv pip install --no-config --only-binary :all: --require-hashes --no-deps --link-mode copy --target build/lib -r requirements.lock'
+
+      - name: Test
+        run: su tester -c 'LANG=C.UTF-8 dbus-run-session -- bin/test'

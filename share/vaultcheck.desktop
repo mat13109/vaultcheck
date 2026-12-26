@@ -1,0 +1,16 @@
+[Desktop Entry]
+Type=Application
+Name=Vaultcheck
+Name[da]=Vaultcheck
+Name[fr]=Vaultcheck
+Name[ar]=Vaultcheck
+Comment=Audit Bitwarden exports for weak, reused and similar passwords
+Comment[fr]=Repérer les mots de passe faibles, réutilisés et similaires dans les exports Bitwarden
+Comment[da]=Find svage, genbrugte og lignende adgangskoder i Bitwarden-eksporter
+Comment[ar]=افحص كلمات المرور الضعيفة والمكررة والمتشابهة في ملفات Bitwarden
+Keywords=Bitwarden;password;audit;security;vault;
+Exec=vaultcheck %F
+Icon=vaultcheck
+Terminal=false
+Categories=Utility;
+StartupWMClass=vaultcheck
