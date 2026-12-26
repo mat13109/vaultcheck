@@ -31,7 +31,8 @@ jobs:
           chown -R tester .
 
       - name: Install locked scanner dependencies
-        run: su tester -c 'uv pip install --no-config --only-binary :all: --require-hashes --no-deps --link-mode copy --target build/lib -r requirements.lock'
+        run: |
+          su tester -c 'uv pip install --python /usr/bin/python3 --no-config --only-binary :all: --require-hashes --no-deps --link-mode copy --target build/lib -r requirements.lock'
 
       - name: Test
         run: su tester -c 'LANG=C.UTF-8 dbus-run-session -- bin/test'
